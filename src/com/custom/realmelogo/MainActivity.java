@@ -1,7 +1,9 @@
 package com.custom.realmelogo;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
@@ -19,6 +21,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.UserHandle;
+import android.os.UserManager;
+import android.text.InputType;
 import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -31,20 +36,31 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
 
@@ -109,6 +125,35 @@ public class MainActivity extends Activity {
     private LinearLayout sbgModePanel;
     private LinearLayout sbgScrimContainer;
     private final Map<String, Button> sbgModeButtons = new HashMap<String, Button>();
+
+    // Views & state in System UI Mod (Drawer Tabs) page
+    private LinearLayout drawerTabsListContainer;
+    private TextView drawerTabsStatusText;
+    private volatile List<DeviceUserInfo> cachedDeviceUsers = new ArrayList<DeviceUserInfo>();
+
+    private static final class DeviceUserInfo {
+        final int userId;
+        final String name;
+        final boolean isManaged;
+        final boolean isPrimary;
+
+        DeviceUserInfo(int userId, String name, boolean isManaged, boolean isPrimary) {
+            this.userId = userId;
+            this.name = name;
+            this.isManaged = isManaged;
+            this.isPrimary = isPrimary;
+        }
+    }
+
+    private static final class DrawerTabItem {
+        String title;
+        int userId;
+
+        DrawerTabItem(String title, int userId) {
+            this.title = title;
+            this.userId = userId;
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -1230,8 +1275,8 @@ public class MainActivity extends Activity {
         body.addView(makeSectionTitle("桌面與應用程式抽屜"));
 
         body.addView(makeSwitchRow(
-                "抽屜分身/工作分頁列顯示 4 格",
-                "解除原本 3 格限制，讓應用程式抽屜頂部分頁列可完整顯示 4 個項目（作用域：com.android.launcher）",
+                "自訂抽屜分身/工作分頁列",
+                "解除原本分頁限制，自訂應用程式抽屜頂部分頁名稱與對應使用者（作用域：com.android.launcher）",
                 prefs.getBoolean(HookEntry.KEY_LAUNCHER_TABS_4, true),
                 new CompoundButton.OnCheckedChangeListener() {
                     @Override
@@ -1241,6 +1286,62 @@ public class MainActivity extends Activity {
                     }
                 }
         ));
+
+        // 抽屜分頁管理卡片
+        LinearLayout tabsCard = makeSubCard();
+        tabsCard.setGravity(Gravity.START);
+        tabsCard.setPadding(dp(14), dp(14), dp(14), dp(14));
+
+        TextView tabsCardTitle = new TextView(this);
+        tabsCardTitle.setText("抽屜分頁管理");
+        tabsCardTitle.setTextColor(COL_TEXT_PRIMARY);
+        tabsCardTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        tabsCardTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        tabsCard.addView(tabsCardTitle);
+
+        drawerTabsStatusText = new TextView(this);
+        drawerTabsStatusText.setText("擁有者（User 0）不可刪除。調整後請點右上角重啟系統桌面生效。");
+        drawerTabsStatusText.setTextColor(COL_TEXT_SECONDARY);
+        drawerTabsStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        drawerTabsStatusText.setPadding(0, dp(4), 0, dp(10));
+        tabsCard.addView(drawerTabsStatusText);
+
+        drawerTabsListContainer = new LinearLayout(this);
+        drawerTabsListContainer.setOrientation(LinearLayout.VERTICAL);
+        tabsCard.addView(drawerTabsListContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout tabBtnRow = new LinearLayout(this);
+        tabBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        tabBtnRow.setPadding(0, dp(12), 0, 0);
+
+        Button addTabBtn = makePillButton("＋ 新增分頁", COL_ACCENT, COL_ACCENT_DARK);
+        addTabBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showTabEditorDialog(-1);
+            }
+        });
+        LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f);
+        addLp.setMargins(0, 0, dp(8), 0);
+        tabBtnRow.addView(addTabBtn, addLp);
+
+        Button autoDetectBtn = makePillButton("自動偵測重設", COL_NAV_PILL, COL_TEXT_PRIMARY);
+        autoDetectBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                resetDrawerTabsFromDetectedUsers();
+            }
+        });
+        tabBtnRow.addView(autoDetectBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        tabsCard.addView(tabBtnRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        body.addView(tabsCard, marginParams(0, dp(6), 0, dp(10)));
+
+        refreshDrawerTabsUi();
+        loadDeviceUsersAsync(true);
 
         body.addView(makeDivider());
 
@@ -1977,5 +2078,599 @@ public class MainActivity extends Activity {
         prefs.edit().putString(HookEntry.KEY_SBG_POOL, "").apply();
         refreshSbgModeUi();
         Toast.makeText(this, "已清空隨機素材池", Toast.LENGTH_SHORT).show();
+    }
+
+    // =========================================================================
+    // Drawer Tabs Management (Dynamic Users + Owner Protection)
+    // =========================================================================
+    private void loadDeviceUsersAsync(final boolean refreshUiAfter) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final List<DeviceUserInfo> users = queryDeviceUsers();
+                cachedDeviceUsers = users;
+                if (refreshUiAfter) {
+                    uiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            refreshDrawerTabsUi();
+                        }
+                    });
+                }
+            }
+        }).start();
+    }
+
+    private List<DeviceUserInfo> queryDeviceUsers() {
+        Map<Integer, DeviceUserInfo> map = new HashMap<Integer, DeviceUserInfo>();
+
+        // 1. 優先透過 Root 執行 pm list users 取得所有使用者完整名稱與旗標
+        try {
+            Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "pm list users"});
+            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
+            Pattern pat = Pattern.compile("UserInfo\\{(\\d+):([^:]*):([0-9a-fA-F]+)\\}");
+            String line;
+            while ((line = br.readLine()) != null) {
+                Matcher m = pat.matcher(line);
+                if (m.find()) {
+                    int uid = Integer.parseInt(m.group(1));
+                    String name = m.group(2).trim();
+                    int flags = Integer.parseInt(m.group(3), 16);
+                    boolean isPrimary = (uid == 0) || ((flags & 0x1) != 0);
+                    boolean isManaged = (flags & 0x20) != 0;
+                    map.put(uid, new DeviceUserInfo(uid, name, isManaged, isPrimary));
+                }
+            }
+            br.close();
+            p.waitFor();
+        } catch (Throwable ignored) {}
+
+        // 2. 補充透過 UserManager.getUserProfiles() 取得當前使用者群組內的 Profile（無 Root 也可用）
+        try {
+            UserManager um = (UserManager) getSystemService(Context.USER_SERVICE);
+            if (um != null) {
+                List<UserHandle> profiles = um.getUserProfiles();
+                if (profiles != null) {
+                    for (UserHandle uh : profiles) {
+                        int uid = (Integer) uh.getClass().getMethod("getIdentifier").invoke(uh);
+                        if (!map.containsKey(uid)) {
+                            boolean isManaged = false;
+                            try {
+                                Object res = um.getClass().getMethod("isManagedProfile", int.class).invoke(um, uid);
+                                isManaged = Boolean.TRUE.equals(res);
+                            } catch (Throwable ignored2) {}
+                            String fallbackName = (uid == 0) ? "擁有者"
+                                    : (uid == 999 ? "MultiApp"
+                                    : (isManaged ? "工作資料夾" : ("使用者 " + uid)));
+                            map.put(uid, new DeviceUserInfo(uid, fallbackName, isManaged, uid == 0));
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        if (!map.containsKey(0)) {
+            map.put(0, new DeviceUserInfo(0, "擁有者", false, true));
+        }
+
+        List<DeviceUserInfo> list = new ArrayList<DeviceUserInfo>(map.values());
+        Collections.sort(list, new Comparator<DeviceUserInfo>() {
+            @Override
+            public int compare(DeviceUserInfo a, DeviceUserInfo b) {
+                return Integer.compare(a.userId, b.userId);
+            }
+        });
+        return list;
+    }
+
+    private String formatDeviceUserLabel(int userId) {
+        for (DeviceUserInfo u : cachedDeviceUsers) {
+            if (u.userId == userId) {
+                return formatDeviceUserLabel(u);
+            }
+        }
+        if (userId == 0) return "User 0 · 擁有者";
+        if (userId == 999) return "User 999 · 應用分身";
+        return "User " + userId;
+    }
+
+    private String formatDeviceUserLabel(DeviceUserInfo u) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("User ").append(u.userId);
+        if (u.name != null && !u.name.isEmpty()) {
+            sb.append(" · ").append(u.name);
+        }
+        if (u.userId == 0 || u.isPrimary) {
+            sb.append("（擁有者）");
+        } else if (u.userId == 999) {
+            sb.append("（應用分身）");
+        } else if (u.isManaged) {
+            sb.append("（工作資料夾）");
+        }
+        return sb.toString();
+    }
+
+    private String suggestTabTitleForUser(DeviceUserInfo u) {
+        if (u.userId == 0 || u.isPrimary) return "個人";
+        if (u.userId == 999) return "應用分身";
+        if (u.isManaged) return "工作";
+        return "使用者" + u.userId;
+    }
+
+    private List<DrawerTabItem> buildDefaultDrawerTabsFromDetected() {
+        List<DrawerTabItem> list = new ArrayList<DrawerTabItem>();
+        list.add(new DrawerTabItem("個人", 0));
+        List<DeviceUserInfo> users = cachedDeviceUsers;
+        if (users == null || users.isEmpty()) {
+            list.add(new DrawerTabItem("應用分身", 999));
+            list.add(new DrawerTabItem("工作", 12));
+            list.add(new DrawerTabItem("使用者10", 10));
+            return list;
+        }
+        DeviceUserInfo multiApp = null;
+        DeviceUserInfo managed = null;
+        List<DeviceUserInfo> others = new ArrayList<DeviceUserInfo>();
+        for (DeviceUserInfo u : users) {
+            if (u.userId == 0) continue;
+            if (u.userId == 999) {
+                multiApp = u;
+            } else if (u.isManaged && managed == null) {
+                managed = u;
+            } else {
+                others.add(u);
+            }
+        }
+        if (multiApp != null) list.add(new DrawerTabItem("應用分身", multiApp.userId));
+        if (managed != null) list.add(new DrawerTabItem("工作", managed.userId));
+        for (DeviceUserInfo u : others) {
+            list.add(new DrawerTabItem(suggestTabTitleForUser(u), u.userId));
+        }
+        return list;
+    }
+
+    private List<DrawerTabItem> loadDrawerTabItems() {
+        List<DrawerTabItem> list = new ArrayList<DrawerTabItem>();
+        String raw = prefs.getString(HookEntry.KEY_LAUNCHER_TABS_CONFIG, "");
+        if (raw != null && !raw.trim().isEmpty()) {
+            try {
+                JSONArray arr = new JSONArray(raw);
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject obj = arr.optJSONObject(i);
+                    if (obj == null) continue;
+                    String title = obj.optString("title", "").trim();
+                    int uid = obj.optInt("userId", -1);
+                    if (uid < 0) continue;
+                    if (title.isEmpty()) title = (uid == 0 ? "個人" : "使用者" + uid);
+                    list.add(new DrawerTabItem(title, uid));
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (list.isEmpty()) {
+            list = buildDefaultDrawerTabsFromDetected();
+        }
+        // 防呆：確保擁有者 (User 0) 一定存在
+        boolean hasOwner = false;
+        for (DrawerTabItem item : list) {
+            if (item.userId == 0) {
+                hasOwner = true;
+                break;
+            }
+        }
+        if (!hasOwner) {
+            list.add(0, new DrawerTabItem("個人", 0));
+        }
+        return list;
+    }
+
+    private void saveDrawerTabItems(List<DrawerTabItem> items) {
+        // 防呆：儲存前再次確保擁有者 (User 0) 不可缺失
+        boolean hasOwner = false;
+        for (DrawerTabItem item : items) {
+            if (item.userId == 0) {
+                hasOwner = true;
+                break;
+            }
+        }
+        if (!hasOwner) {
+            items.add(0, new DrawerTabItem("個人", 0));
+        }
+        try {
+            JSONArray arr = new JSONArray();
+            for (DrawerTabItem item : items) {
+                JSONObject obj = new JSONObject();
+                obj.put("title", item.title);
+                obj.put("userId", item.userId);
+                arr.put(obj);
+            }
+            prefs.edit().putString(HookEntry.KEY_LAUNCHER_TABS_CONFIG, arr.toString()).apply();
+            ensureScopeIfRoot("com.android.launcher");
+        } catch (Throwable t) {
+            Toast.makeText(this, "儲存分頁設定失敗：" + t.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void resetDrawerTabsFromDetectedUsers() {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final List<DeviceUserInfo> users = queryDeviceUsers();
+                cachedDeviceUsers = users;
+                uiHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        List<DrawerTabItem> defaults = buildDefaultDrawerTabsFromDetected();
+                        saveDrawerTabItems(defaults);
+                        refreshDrawerTabsUi();
+                        Toast.makeText(MainActivity.this,
+                                "已依裝置使用者重設為 " + defaults.size() + " 個分頁，請重啟系統桌面生效",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void refreshDrawerTabsUi() {
+        if (drawerTabsListContainer == null) return;
+        drawerTabsListContainer.removeAllViews();
+
+        final List<DrawerTabItem> items = loadDrawerTabItems();
+        if (drawerTabsStatusText != null) {
+            int detectedCount = cachedDeviceUsers != null ? cachedDeviceUsers.size() : 0;
+            String detectedHint = detectedCount > 0 ? ("（已偵測 " + detectedCount + " 個裝置使用者）") : "";
+            drawerTabsStatusText.setText("目前共 " + items.size() + " 個分頁" + detectedHint + "。擁有者（User 0）不可刪除，修改後請點右上角重啟系統桌面生效。");
+        }
+
+        for (int i = 0; i < items.size(); i++) {
+            final int index = i;
+            final DrawerTabItem item = items.get(i);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(12), dp(10), dp(10), dp(10));
+            GradientDrawable rowBg = new GradientDrawable();
+            rowBg.setCornerRadius(dp(12));
+            rowBg.setColor(0xFF212530);
+            rowBg.setStroke(dp(1), COL_DIVIDER);
+            row.setBackground(rowBg);
+
+            LinearLayout infoCol = new LinearLayout(this);
+            infoCol.setOrientation(LinearLayout.VERTICAL);
+
+            TextView titleTv = new TextView(this);
+            titleTv.setText((index + 1) + ". " + item.title);
+            titleTv.setTextColor(COL_TEXT_PRIMARY);
+            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+            infoCol.addView(titleTv);
+
+            TextView subTv = new TextView(this);
+            subTv.setText(formatDeviceUserLabel(item.userId));
+            subTv.setTextColor(COL_TEXT_SECONDARY);
+            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            subTv.setPadding(0, dp(2), 0, 0);
+            infoCol.addView(subTv);
+
+            row.addView(infoCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            // 上移
+            TextView upBtn = makeSmallActionChip("↑", index > 0 ? COL_NAV_PILL : 0xFF1A1D24,
+                    index > 0 ? COL_TEXT_PRIMARY : 0xFF555B6A);
+            if (index > 0) {
+                upBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        List<DrawerTabItem> cur = loadDrawerTabItems();
+                        if (index > 0 && index < cur.size()) {
+                            Collections.swap(cur, index, index - 1);
+                            saveDrawerTabItems(cur);
+                            refreshDrawerTabsUi();
+                        }
+                    }
+                });
+            }
+            LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            chipLp.setMargins(dp(4), 0, 0, 0);
+            row.addView(upBtn, chipLp);
+
+            // 下移
+            TextView downBtn = makeSmallActionChip("↓", index < items.size() - 1 ? COL_NAV_PILL : 0xFF1A1D24,
+                    index < items.size() - 1 ? COL_TEXT_PRIMARY : 0xFF555B6A);
+            if (index < items.size() - 1) {
+                downBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        List<DrawerTabItem> cur = loadDrawerTabItems();
+                        if (index >= 0 && index < cur.size() - 1) {
+                            Collections.swap(cur, index, index + 1);
+                            saveDrawerTabItems(cur);
+                            refreshDrawerTabsUi();
+                        }
+                    }
+                });
+            }
+            row.addView(downBtn, chipLp);
+
+            // 編輯
+            TextView editBtn = makeSmallActionChip("編輯", COL_NAV_PILL, COL_TEXT_PRIMARY);
+            editBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    showTabEditorDialog(index);
+                }
+            });
+            row.addView(editBtn, chipLp);
+
+            // 刪除（擁有者 User 0 防呆鎖定）
+            if (item.userId == 0) {
+                TextView lockBadge = makeSmallActionChip("擁有者", 0xFF28334A, COL_ACCENT);
+                lockBadge.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        Toast.makeText(MainActivity.this, "擁有者（User 0）為必要分頁，不可刪除", Toast.LENGTH_SHORT).show();
+                    }
+                });
+                row.addView(lockBadge, chipLp);
+            } else {
+                TextView delBtn = makeSmallActionChip("刪除", 0xFF4A2429, 0xFFFFB4AB);
+                delBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        List<DrawerTabItem> cur = loadDrawerTabItems();
+                        if (index >= 0 && index < cur.size()) {
+                            if (cur.get(index).userId == 0) {
+                                Toast.makeText(MainActivity.this, "擁有者（User 0）不可刪除", Toast.LENGTH_SHORT).show();
+                                return;
+                            }
+                            String removedName = cur.get(index).title;
+                            cur.remove(index);
+                            saveDrawerTabItems(cur);
+                            refreshDrawerTabsUi();
+                            Toast.makeText(MainActivity.this, "已刪除分頁「" + removedName + "」", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                });
+                row.addView(delBtn, chipLp);
+            }
+
+            drawerTabsListContainer.addView(row, marginParams(0, 0, 0, dp(8)));
+        }
+    }
+
+    private TextView makeSmallActionChip(String text, int bgColor, int textColor) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(textColor);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setPadding(dp(8), dp(6), dp(8), dp(6));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(8));
+        bg.setColor(bgColor);
+        tv.setBackground(bg);
+        return tv;
+    }
+
+    private void showTabEditorDialog(final int editIndex) {
+        final List<DrawerTabItem> currentItems = loadDrawerTabItems();
+        final boolean isEdit = (editIndex >= 0 && editIndex < currentItems.size());
+        final DrawerTabItem editing = isEdit ? currentItems.get(editIndex) : null;
+        final boolean isOwnerLocked = (editing != null && editing.userId == 0);
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(16), dp(20), dp(8));
+        scroll.addView(box);
+
+        TextView nameLabel = new TextView(this);
+        nameLabel.setText("分頁名稱");
+        nameLabel.setTextColor(COL_ACCENT);
+        nameLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        box.addView(nameLabel);
+
+        final EditText nameInput = new EditText(this);
+        nameInput.setHint("輸入分頁名稱（例如：應用分身、工作）");
+        nameInput.setTextColor(COL_TEXT_PRIMARY);
+        nameInput.setHintTextColor(COL_TEXT_SECONDARY);
+        nameInput.setSingleLine(true);
+        if (editing != null) {
+            nameInput.setText(editing.title);
+            nameInput.setSelection(editing.title.length());
+        }
+        box.addView(nameInput, marginParams(0, dp(4), 0, dp(14)));
+
+        TextView userLabel = new TextView(this);
+        userLabel.setText("對應使用者");
+        userLabel.setTextColor(COL_ACCENT);
+        userLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        box.addView(userLabel);
+
+        final int[] selectedUidHolder = new int[]{editing != null ? editing.userId : -1};
+        final boolean[] isManualSelected = new boolean[]{false};
+        final EditText manualUidInput = new EditText(this);
+        manualUidInput.setHint("手動輸入 User ID（例如：10、12、999）");
+        manualUidInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        manualUidInput.setTextColor(COL_TEXT_PRIMARY);
+        manualUidInput.setHintTextColor(COL_TEXT_SECONDARY);
+        manualUidInput.setVisibility(View.GONE);
+
+        if (isOwnerLocked) {
+            TextView lockedTv = new TextView(this);
+            lockedTv.setText(formatDeviceUserLabel(0) + "\n擁有者分頁不可變更對應使用者，僅可修改顯示名稱。");
+            lockedTv.setTextColor(COL_TEXT_SECONDARY);
+            lockedTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            lockedTv.setPadding(0, dp(6), 0, dp(6));
+            box.addView(lockedTv);
+        } else {
+            final RadioGroup rg = new RadioGroup(this);
+            rg.setOrientation(RadioGroup.VERTICAL);
+
+            List<DeviceUserInfo> users = cachedDeviceUsers;
+            if (users == null || users.isEmpty()) {
+                users = queryDeviceUsers();
+                cachedDeviceUsers = users;
+            }
+
+            final String[] lastAutoFilledTitle = new String[]{""};
+            int checkedRadioId = -1;
+            int manualRadioId = View.generateViewId();
+            boolean matchedDetected = false;
+
+            for (final DeviceUserInfo u : users) {
+                // 新增或編輯非擁有者分頁時，不允許選擇擁有者 User 0（避免重複擁有者）
+                if (u.userId == 0) continue;
+
+                boolean alreadyUsed = false;
+                for (int j = 0; j < currentItems.size(); j++) {
+                    if (j != editIndex && currentItems.get(j).userId == u.userId) {
+                        alreadyUsed = true;
+                        break;
+                    }
+                }
+
+                RadioButton rb = new RadioButton(this);
+                int rbId = View.generateViewId();
+                rb.setId(rbId);
+                rb.setText(formatDeviceUserLabel(u) + (alreadyUsed ? " [已加入]" : ""));
+                rb.setTextColor(alreadyUsed ? COL_TEXT_SECONDARY : COL_TEXT_PRIMARY);
+                rb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                rb.setPadding(dp(4), dp(8), dp(4), dp(8));
+                rb.setTag(u);
+                rg.addView(rb);
+
+                if (editing != null && editing.userId == u.userId) {
+                    checkedRadioId = rbId;
+                    matchedDetected = true;
+                } else if (!isEdit && checkedRadioId == -1 && !alreadyUsed) {
+                    checkedRadioId = rbId;
+                    selectedUidHolder[0] = u.userId;
+                    String suggested = suggestTabTitleForUser(u);
+                    nameInput.setText(suggested);
+                    nameInput.setSelection(suggested.length());
+                    lastAutoFilledTitle[0] = suggested;
+                }
+            }
+
+            RadioButton manualRb = new RadioButton(this);
+            manualRb.setId(manualRadioId);
+            manualRb.setText("手動輸入 User ID");
+            manualRb.setTextColor(COL_TEXT_PRIMARY);
+            manualRb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            manualRb.setPadding(dp(4), dp(8), dp(4), dp(8));
+            rg.addView(manualRb);
+
+            if (editing != null && !matchedDetected) {
+                checkedRadioId = manualRadioId;
+                isManualSelected[0] = true;
+                manualUidInput.setVisibility(View.VISIBLE);
+                manualUidInput.setText(String.valueOf(editing.userId));
+            } else if (checkedRadioId == -1) {
+                checkedRadioId = manualRadioId;
+                isManualSelected[0] = true;
+                manualUidInput.setVisibility(View.VISIBLE);
+            }
+
+            rg.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+                @Override
+                public void onCheckedChanged(RadioGroup group, int checkedId) {
+                    if (checkedId == manualRadioId) {
+                        isManualSelected[0] = true;
+                        manualUidInput.setVisibility(View.VISIBLE);
+                    } else {
+                        isManualSelected[0] = false;
+                        manualUidInput.setVisibility(View.GONE);
+                        View rbView = group.findViewById(checkedId);
+                        if (rbView != null && rbView.getTag() instanceof DeviceUserInfo) {
+                            DeviceUserInfo chosen = (DeviceUserInfo) rbView.getTag();
+                            selectedUidHolder[0] = chosen.userId;
+                            if (!isEdit) {
+                                String curText = nameInput.getText().toString().trim();
+                                if (curText.isEmpty() || curText.equals(lastAutoFilledTitle[0])) {
+                                    String suggested = suggestTabTitleForUser(chosen);
+                                    nameInput.setText(suggested);
+                                    nameInput.setSelection(suggested.length());
+                                    lastAutoFilledTitle[0] = suggested;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            if (checkedRadioId != -1) {
+                rg.check(checkedRadioId);
+            }
+
+            box.addView(rg, marginParams(0, dp(4), 0, dp(6)));
+            box.addView(manualUidInput, marginParams(0, 0, 0, dp(8)));
+        }
+
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(isEdit ? "編輯抽屜分頁" : "新增抽屜分頁")
+                .setView(scroll)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("確定", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        String title = nameInput.getText().toString().trim();
+                        if (title.isEmpty()) {
+                            Toast.makeText(MainActivity.this, "請輸入分頁名稱", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+
+                        int uid;
+                        if (isOwnerLocked) {
+                            uid = 0;
+                        } else if (isManualSelected[0]) {
+                            String uidStr = manualUidInput.getText().toString().trim();
+                            if (uidStr.isEmpty()) {
+                                Toast.makeText(MainActivity.this, "請輸入有效的 User ID", Toast.LENGTH_SHORT).show();
+                                return;
+                            }
+                            try {
+                                uid = Integer.parseInt(uidStr);
+                            } catch (NumberFormatException e) {
+                                Toast.makeText(MainActivity.this, "User ID 必須為整數", Toast.LENGTH_SHORT).show();
+                                return;
+                            }
+                            if (uid < 0) {
+                                Toast.makeText(MainActivity.this, "User ID 不可小於 0", Toast.LENGTH_SHORT).show();
+                                return;
+                            }
+                        } else {
+                            uid = selectedUidHolder[0];
+                            if (uid < 0) {
+                                Toast.makeText(MainActivity.this, "請選擇對應的使用者", Toast.LENGTH_SHORT).show();
+                                return;
+                            }
+                        }
+
+                        List<DrawerTabItem> items = loadDrawerTabItems();
+                        for (int j = 0; j < items.size(); j++) {
+                            if (j != editIndex && items.get(j).userId == uid) {
+                                Toast.makeText(MainActivity.this,
+                                        "User " + uid + " 已存在於分頁列表中，請選擇其他使用者",
+                                        Toast.LENGTH_SHORT).show();
+                                return;
+                            }
+                        }
+
+                        if (isEdit && editIndex < items.size()) {
+                            items.get(editIndex).title = title;
+                            items.get(editIndex).userId = uid;
+                            saveDrawerTabItems(items);
+                            refreshDrawerTabsUi();
+                            Toast.makeText(MainActivity.this, "已更新分頁「" + title + "」，請重啟系統桌面生效", Toast.LENGTH_SHORT).show();
+                        } else {
+                            items.add(new DrawerTabItem(title, uid));
+                            saveDrawerTabItems(items);
+                            refreshDrawerTabsUi();
+                            Toast.makeText(MainActivity.this, "已新增分頁「" + title + "」，請重啟系統桌面生效", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                })
+                .show();
     }
 }

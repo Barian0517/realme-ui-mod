@@ -1,6 +1,8 @@
 package com.custom.realmelogo;
 
 import android.app.Activity;
+import android.app.Application;
+import android.app.Instrumentation;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Resources;
@@ -58,6 +60,7 @@ public class HookEntry implements IXposedHookLoadPackage {
     public static final String KEY_BG_VERSION = "bg_version";
     public static final String KEY_HIDE_UPDATE_BTN = "hide_update_btn";
     public static final String KEY_LAUNCHER_TABS_4 = "launcher_tabs_4";
+    public static final String KEY_LAUNCHER_TABS_CONFIG = "launcher_tabs_config";
     public static final String KEY_LAUNCHER_FORCE_STOP = "launcher_force_stop";
     public static final String KEY_SCOPE_SETTINGS = "scope_settings_enabled";
     public static final String KEY_SCOPE_LAUNCHER = "scope_launcher_enabled";
@@ -773,54 +776,123 @@ public class HookEntry implements IXposedHookLoadPackage {
     // =========================================================================
     // Settings UI Global Background (3 Modes: Fixed / Grouped / Random)
     // =========================================================================
+    private static volatile boolean sLifecycleRegistered = false;
+
     private static void hookSettingsBackground() {
         try {
+            // 1. 主機制：透過 Application.registerActivityLifecycleCallbacks 監聽所有 Activity 生命週期
+            // （避免 Android 14~16 ART 內聯 Activity.onResume/onPostCreate 導致直接 Hook 失效）
             XposedHelpers.findAndHookMethod(
-                Activity.class,
-                "onPostCreate",
-                Bundle.class,
+                Instrumentation.class,
+                "callApplicationOnCreate",
+                Application.class,
                 new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        Activity act = (Activity) param.thisObject;
-                        applySettingsBackground(act);
+                        if (sLifecycleRegistered) return;
+                        Object arg = param.args[0];
+                        if (!(arg instanceof Application)) return;
+                        sLifecycleRegistered = true;
+                        Application app = (Application) arg;
+                        app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+                            @Override
+                            public void onActivityCreated(Activity activity, Bundle savedInstanceState) {
+                                // 延後到 post 確保 setContentView 完成
+                                try {
+                                    Window w = activity.getWindow();
+                                    if (w != null && w.getDecorView() != null) {
+                                        w.getDecorView().post(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                applySettingsBackground(activity);
+                                            }
+                                        });
+                                    }
+                                } catch (Throwable ignored) {}
+                            }
+
+                            @Override
+                            public void onActivityStarted(Activity activity) {
+                                applySettingsBackground(activity);
+                            }
+
+                            @Override
+                            public void onActivityResumed(Activity activity) {
+                                applySettingsBackground(activity);
+                                resumeActivityVideo(activity);
+                            }
+
+                            @Override
+                            public void onActivityPaused(Activity activity) {
+                                pauseActivityVideo(activity);
+                            }
+
+                            @Override
+                            public void onActivityStopped(Activity activity) {}
+
+                            @Override
+                            public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}
+
+                            @Override
+                            public void onActivityDestroyed(Activity activity) {
+                                releaseActivityVideo(activity);
+                            }
+                        });
                     }
                 }
             );
 
-            XposedHelpers.findAndHookMethod(
-                Activity.class,
-                "onResume",
+            // 2. 備援機制：Hook Instrumentation 派發入口（防止 callApplicationOnCreate 錯過時機）
+            XposedBridge.hookAllMethods(
+                Instrumentation.class,
+                "callActivityOnResume",
                 new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        Activity act = (Activity) param.thisObject;
-                        applySettingsBackground(act);
-                        resumeActivityVideo(act);
+                        if (param.args != null && param.args.length > 0 && param.args[0] instanceof Activity) {
+                            Activity act = (Activity) param.args[0];
+                            applySettingsBackground(act);
+                            resumeActivityVideo(act);
+                        }
                     }
                 }
             );
 
-            XposedHelpers.findAndHookMethod(
-                Activity.class,
-                "onPause",
+            XposedBridge.hookAllMethods(
+                Instrumentation.class,
+                "callActivityOnPostCreate",
                 new XC_MethodHook() {
                     @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        Activity act = (Activity) param.thisObject;
-                        pauseActivityVideo(act);
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (param.args != null && param.args.length > 0 && param.args[0] instanceof Activity) {
+                            applySettingsBackground((Activity) param.args[0]);
+                        }
                     }
                 }
             );
 
-            XposedHelpers.findAndHookMethod(
-                Activity.class,
-                "onDestroy",
+            XposedBridge.hookAllMethods(
+                Instrumentation.class,
+                "callActivityOnPause",
                 new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        Activity act = (Activity) param.thisObject;
-                        releaseActivityVideo(act);
+                        if (param.args != null && param.args.length > 0 && param.args[0] instanceof Activity) {
+                            pauseActivityVideo((Activity) param.args[0]);
+                        }
+                    }
+                }
+            );
+
+            XposedBridge.hookAllMethods(
+                Instrumentation.class,
+                "callActivityOnDestroy",
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (param.args != null && param.args.length > 0 && param.args[0] instanceof Activity) {
+                            releaseActivityVideo((Activity) param.args[0]);
+                        }
                     }
                 }
             );
